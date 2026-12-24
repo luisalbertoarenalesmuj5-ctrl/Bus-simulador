@@ -1,0 +1,117 @@
+name: Publish Debug APK Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - apk-distribution/app-debug.apk
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-apk:
+    name: Validate & Publish Prebuilt Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate prebuilt APK and SHA-256 checksum
+        id: validate
+        env:
+          APK_PATH: apk-distribution/app-debug.apk
+          SUM_PATH: apk-distribution/app-debug.apk.sha256
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: $APK_PATH is missing or empty." >&2
+            exit 1
+          fi
+
+          if [ ! -f "$SUM_PATH" ] || [ ! -s "$SUM_PATH" ]; then
+            echo "ERROR: $SUM_PATH is missing or empty." >&2
+            exit 1
+          fi
+
+          EXPECTED_SUM=$(awk '{print $1}' "$SUM_PATH" | head -n 1)
+          ACTUAL_SUM=$(sha256sum "$APK_PATH" | awk '{print $1}')
+
+          if [ -z "$EXPECTED_SUM" ] || [ "$EXPECTED_SUM" != "$ACTUAL_SUM" ]; then
+            echo "ERROR: SHA-256 checksum mismatch!" >&2
+            echo "Expected: $EXPECTED_SUM" >&2
+            echo "Actual:   $ACTUAL_SUM" >&2
+            exit 1
+          fi
+
+          unzip -tq "$APK_PATH"
+
+          APK_BYTES=$(stat -c%s "$APK_PATH")
+          APK_HUMAN=$(du -h "$APK_PATH" | awk '{print $1}')
+
+          echo "sha256=$ACTUAL_SUM" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=$APK_BYTES" >> "$GITHUB_OUTPUT"
+          echo "size_human=$APK_HUMAN" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload app-debug.apk
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: debug-apk-build-${{ github.run_number }}-${{ github.run_attempt }}
+          APK_PATH: apk-distribution/app-debug.apk
+          SHA256: ${{ steps.validate.outputs.sha256 }}
+          SIZE_HUMAN: ${{ steps.validate.outputs.size_human }}
+          SIZE_BYTES: ${{ steps.validate.outputs.size_bytes }}
+        run: |
+          set -euo pipefail
+
+          NOTES=$(cat <<EOF
+          Prebuilt Android debug APK compiled inside Google AI Studio.
+
+          - **Tag:** \`${TAG}\`
+          - **Asset:** \`app-debug.apk\`
+          - **Size:** ${SIZE_HUMAN} (${SIZE_BYTES} bytes)
+          - **SHA-256:** \`${SHA256}\`
+          - **Direct Download (Latest):** https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk
+          EOF
+          )
+
+          gh release create "$TAG" "$APK_PATH" \
+            --title "Debug APK Build #${GITHUB_RUN_NUMBER} (Attempt ${GITHUB_RUN_ATTEMPT})" \
+            --notes "$NOTES" \
+            --latest
+
+          RELEASE_URL=$(gh release view "$TAG" --json url --jq .url)
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+          echo "download_url=$DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Write job summary
+        if: success()
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          SIZE_HUMAN: ${{ steps.validate.outputs.size_human }}
+          SIZE_BYTES: ${{ steps.validate.outputs.size_bytes }}
+          SHA256: ${{ steps.validate.outputs.sha256 }}
+          RELEASE_URL: ${{ steps.release.outputs.release_url }}
+          DOWNLOAD_URL: ${{ steps.release.outputs.download_url }}
+        run: |
+          {
+            echo "## Debug APK Published"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Release Tag | \`${TAG}\` |"
+            echo "| APK Asset | \`app-debug.apk\` |"
+            echo "| APK Size | ${SIZE_HUMAN} (${SIZE_BYTES} bytes) |"
+            echo "| SHA-256 | \`${SHA256}\` |"
+            echo "| Release Page | ${RELEASE_URL} |"
+            echo "| Direct Latest Download | ${DOWNLOAD_URL} |"
+          } >> "$GITHUB_STEP_SUMMARY"
